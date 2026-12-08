@@ -69,34 +69,73 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        val remoteUrl = VpnStateStore.getRemotePanelUrl(this).trim()
-        val useRemotePanel = remoteUrl.startsWith("https://", ignoreCase = true)
-
+        // The privileged bridge is available only to the bundled, trusted app UI.
+        // Remote dashboards are opened in the system browser, never inside this WebView.
         webView = WebView(this).apply {
             setBackgroundColor(Color.parseColor("#080B10"))
             settings.apply {
                 javaScriptEnabled = true
                 domStorageEnabled = true
-                // The local bundled UI needs asset access; remote panels must not read local files.
-                allowFileAccess = !useRemotePanel
-                allowContentAccess = !useRemotePanel
+                allowFileAccess = true // Required for the bundled android_asset UI.
+                allowContentAccess = false
+                allowFileAccessFromFileURLs = false
+                allowUniversalAccessFromFileURLs = false
                 mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
                 cacheMode = WebSettings.LOAD_DEFAULT
                 mediaPlaybackRequiresUserGesture = false
             }
-            // A remote page must never receive the privileged bridge: it exposes profile
-            // data (including WireGuard private keys) and can invoke VPN actions.
-            if (!useRemotePanel) addJavascriptInterface(NexusJsBridge(), "NexusNative")
+            addJavascriptInterface(NexusJsBridge(), "NexusNative")
             webChromeClient = WebChromeClient()
             webViewClient = object : WebViewClient() {
                 override fun shouldOverrideUrlLoading(
                     view: WebView?,
                     request: WebResourceRequest?
-                ): Boolean = false
+                ): Boolean {
+                    val target = request?.url ?: return true
+                    val value = target.toString()
+                    if (value.startsWith("file:///android_asset/")) return false
+
+                    // Never navigate the bridge-enabled WebView to a remote or arbitrary page.
+                    if (request.isForMainFrame &&
+                        target.scheme.equals("https", ignoreCase = true) &&
+                        !target.host.isNullOrBlank() &&
+                        target.userInfo.isNullOrBlank()
+                    ) {
+                        try {
+                            startActivity(Intent(Intent.ACTION_VIEW, target))
+                        } catch (_: Throwable) {
+                            pushToast("امکان باز کردن پیوند خارجی وجود ندارد")
+                        }
+                    }
+                    return true
+                }
+
+                override fun shouldInterceptRequest(
+                    view: WebView?,
+                    request: WebResourceRequest?
+                ): android.webkit.WebResourceResponse? {
+                    val target = request?.url ?: return null
+                    val scheme = target.scheme?.lowercase()
+                    // Block remote scripts, frames, styles and other subresources too:
+                    // JavaScript interfaces are exposed to every frame in a WebView.
+                    if (scheme == "http" || scheme == "https") {
+                        return android.webkit.WebResourceResponse(
+                            "text/plain",
+                            "UTF-8",
+                            403,
+                            "Blocked by NexusVPN",
+                            emptyMap(),
+                            java.io.ByteArrayInputStream(ByteArray(0))
+                        )
+                    }
+                    return null
+                }
 
                 override fun onPageFinished(view: WebView?, url: String?) {
                     super.onPageFinished(view, url)
-                    pushStateToWeb(force = true)
+                    if (url?.startsWith("file:///android_asset/") == true) {
+                        pushStateToWeb(force = true)
+                    }
                 }
             }
         }
@@ -104,11 +143,7 @@ class MainActivity : AppCompatActivity() {
         setContentView(webView)
         VpnStateStore.addListener(stateListener)
 
-        if (useRemotePanel) {
-            webView.loadUrl(remoteUrl)
-        } else {
-            webView.loadUrl("file:///android_asset/ui/index.html")
-        }
+        webView.loadUrl("file:///android_asset/ui/index.html")
 
         // Initial public IP check on launch
         scope.launch {
@@ -463,12 +498,22 @@ class MainActivity : AppCompatActivity() {
 
         @JavascriptInterface
         fun setRemotePanelUrl(url: String) {
-            VpnStateStore.setRemotePanelUrl(this@MainActivity, url)
+            val target = try { android.net.Uri.parse(url.trim()) } catch (_: Throwable) { null }
+            val validHttps = target != null &&
+                target.scheme.equals("https", ignoreCase = true) &&
+                !target.host.isNullOrBlank() &&
+                target.userInfo.isNullOrBlank()
+            if (!validHttps) {
+                VpnStateStore.setRemotePanelUrl(this@MainActivity, "")
+                pushToast("فقط نشانی HTTPS معتبر پذیرفته می‌شود")
+                return
+            }
+            VpnStateStore.setRemotePanelUrl(this@MainActivity, target.toString())
             runOnUiThread {
-                if (url.startsWith("http://") || url.startsWith("https://")) {
-                    webView.loadUrl(url)
-                } else {
-                    webView.loadUrl("file:///android_asset/ui/index.html")
+                try {
+                    startActivity(Intent(Intent.ACTION_VIEW, target))
+                } catch (_: Throwable) {
+                    pushToast("امکان باز کردن داشبورد خارجی وجود ندارد")
                 }
             }
         }
